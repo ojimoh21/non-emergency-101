@@ -11,7 +11,8 @@ export type Turn = { text: string; speaker?: string };
 export const startTranscriber = async(
   token: string,
   onTurn: (order: number, turn: Turn) => void,
-  onError: (error: string) => void
+  // Called if the session fails, and whenever it closes, even if we closed it.
+  onLost: (message: string) => void
 ): Promise<StreamingTranscriber>  => {
   const transcriber = new StreamingTranscriber({
     token,
@@ -26,13 +27,16 @@ export const startTranscriber = async(
   });
 
   transcriber.on("open", ({ id, expires_at }) => console.log('Session ID:', id, 'Expires at:', expires_at));
-  transcriber.on("close", (code: number, reason: string) => console.log('Closed', code, reason));
+  transcriber.on("close", (code: number, reason: string) => {
+    console.log('Closed', code, reason);
+    onLost("The connection closed, so the transcript has stopped. Copy anything you need before starting a new call.");
+  });
   transcriber.on("turn", ({ turn_order, transcript, speaker_label }) => {
     onTurn(turn_order, { text: transcript, speaker: speaker_label });
   });
   transcriber.on("error", (error: Error) => {
       console.error('Error', error);
-      onError("Whoops, something went wrong! Please try again!")
+      onLost("Whoops, something went wrong! Please try again!")
     }
   );
 

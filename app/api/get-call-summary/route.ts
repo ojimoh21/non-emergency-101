@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server'
+import { errorResponse } from "@/lib/error-response";
 import { isRateLimited } from "@/lib/rate-limit";
 
 // Each visitor can request up to 10 summaries a minute.
@@ -59,18 +60,12 @@ export async function POST(req: NextRequest) {
   const requestID = crypto.randomUUID()
 
   if (isRateLimited(req, "summary", REQUESTS_PER_MINUTE, 60_000)) {
-    return Response.json(
-      { error: "Too many summaries requested. Please wait a minute and try again." },
-      { status: 429, headers: { "X-Request-Id": requestID } }
-    );
+    return errorResponse("Too many summaries requested. Please wait a minute and try again.", 429, requestID);
   }
 
   const transcript = await req.text();
   if (transcript.length > MAX_TRANSCRIPT_CHARACTERS) {
-    return Response.json(
-      { error: "The transcript is too long to summarise." },
-      { status: 413, headers: { "X-Request-Id": requestID } }
-    );
+    return errorResponse("The transcript is too long to summarise.", 413, requestID);
   }
 
   try {
@@ -78,9 +73,6 @@ export async function POST(req: NextRequest) {
     return Response.json({ summary });
   } catch (error) {
     console.error(`Request ID: ${requestID}`, error);
-    return Response.json(
-      { error: "Failed to generate a summary in AssemblyAI" },
-      { status: 500, headers: { "X-Request-Id": requestID } }
-    )
+    return errorResponse("Failed to generate a summary in AssemblyAI", 500, requestID);
   }
 }

@@ -96,12 +96,23 @@ describe("startTranscriber", () => {
   });
 
   it("reports a friendly message when the connection errors", async () => {
-    const onError = vi.fn();
-    await startTranscriber("temp-token", vi.fn(), onError);
+    const onLost = vi.fn();
+    await startTranscriber("temp-token", vi.fn(), onLost);
 
     FakeStreamingTranscriber.instances[0].emit("error", new Error("socket closed"));
 
-    expect(onError).toHaveBeenCalledWith("Whoops, something went wrong! Please try again!");
+    expect(onLost).toHaveBeenCalledWith("Whoops, something went wrong! Please try again!");
+  });
+
+  it("reports when the session closes", async () => {
+    const onLost = vi.fn();
+    await startTranscriber("temp-token", vi.fn(), onLost);
+
+    FakeStreamingTranscriber.instances[0].emit("close", 1006, "");
+
+    expect(onLost).toHaveBeenCalledWith(
+      expect.stringContaining("the transcript has stopped"),
+    );
   });
 
   it("rejects if the connection can't be opened", async () => {

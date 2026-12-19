@@ -1,3 +1,4 @@
+import { errorResponse } from "@/lib/error-response";
 import { isRateLimited } from "@/lib/rate-limit";
 
 // Each visitor can start up to 10 calls a minute.
@@ -38,10 +39,7 @@ export async function GET(request: Request) {
   const requestID = crypto.randomUUID()
 
   if (isRateLimited(request, "token", REQUESTS_PER_MINUTE, 60_000)) {
-    return Response.json(
-      { error: "Too many calls started. Please wait a minute and try again." },
-      { status: 429, headers: { "X-Request-Id": requestID } }
-    );
+    return errorResponse("Too many calls started. Please wait a minute and try again.", 429, requestID);
   }
 
   try {
@@ -49,9 +47,6 @@ export async function GET(request: Request) {
     return Response.json({ token });
   } catch (error) {
     console.error(`Request ID: ${requestID}`, error);
-    return Response.json(
-      { error: "Failed to fetch AssemblyAI token" },
-      { status: 500, headers: { "X-Request-Id": requestID } }
-    );
+    return errorResponse("Failed to fetch AssemblyAI token", 500, requestID);
   }
 }

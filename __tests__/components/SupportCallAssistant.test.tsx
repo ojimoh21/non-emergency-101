@@ -17,6 +17,7 @@ const fetchMock = vi.fn<typeof fetch>();
 // What the component handed to the fakes, so tests can play the other side.
 let sendTurn: (order: number, turn: Turn) => void;
 let sendTranscriberError: (message: string) => void;
+let sendClose: () => void;
 let sendAudio: (chunk: Float32Array) => void;
 const transcriber = { sendAudio: vi.fn(), close: vi.fn() };
 const microphone = { stop: vi.fn() };
@@ -40,9 +41,10 @@ beforeEach(() => {
   transcriber.close.mockReset().mockResolvedValue(undefined);
   microphone.stop.mockReset();
 
-  vi.mocked(startTranscriber).mockReset().mockImplementation(async (_token, onTurn, onError) => {
+  vi.mocked(startTranscriber).mockReset().mockImplementation(async (_token, onTurn, onLost) => {
     sendTurn = (order, turn) => act(() => onTurn(order, turn));
-    sendTranscriberError = (message) => act(() => onError(message));
+    sendTranscriberError = (message) => act(() => onLost(message));
+    sendClose = () => sendTranscriberError("The connection closed, so the transcript has stopped.");
     return transcriber as never;
   });
   vi.mocked(startMicrophone).mockReset().mockImplementation(async (onChunk) => {
@@ -131,7 +133,9 @@ describe("SupportCallAssistant", () => {
     });
 
     it("shows an error if the token can't be fetched", async () => {
-      respondWith({ token: () => new Response(null, { status: 500 }) });
+      respondWith({
+        token: () => Response.json({ error: "Failed to fetch AssemblyAI token" }, { status: 500 }),
+      });
       const view = renderAssistant();
 
       await view.user.click(view.startButton());
@@ -141,6 +145,16 @@ describe("SupportCallAssistant", () => {
       expect(startTranscriber).not.toHaveBeenCalled();
       expect(startMicrophone).not.toHaveBeenCalled();
       expect(view.startButton()).toBeEnabled();
+    });
+
+    it("explains that too many calls were started", async () => {
+      const message = "Too many calls started. Please wait a minute and try again.";
+      respondWith({ token: () => Response.json({ error: message }, { status: 429 }) });
+      const view = renderAssistant();
+
+      await view.user.click(view.startButton());
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(message);
     });
 
     it("explains a denied microphone and closes the transcriber", async () => {
@@ -224,10 +238,85 @@ describe("SupportCallAssistant", () => {
       expect(screen.getByRole("alert")).toHaveTextContent(
         "Whoops, something went wrong! Please try again!",
       );
-      expect(view.status()).toHaveTextContent("Error");
+      await waitFor(() => expect(view.status()).toHaveTextContent("Error"));
       expect(microphone.stop).toHaveBeenCalledTimes(1);
       await waitFor(() => expect(transcriber.close).toHaveBeenCalledTimes(1));
       expect(view.startButton()).toBeEnabled();
+    });
+  });
+
+  describe("when the session closes", () => {
+    it("stops the call, says so and summarises what was said, if nobody ended it", async () => {
+      const view = await startLiveCall();
+      sendTurn(0, { text: "Hello", speaker: "A" });
+
+      sendClose();
+
+      expect(await screen.findByText("Reason for call: Noise complaint.")).toBeInTheDocument();
+      expect(view.status()).toHaveTextContent("Error");
+      expect(screen.getByRole("alert")).toHaveTextContent("the transcript has stopped");
+      expect(microphone.stop).toHaveBeenCalledTimes(1);
+      expect(view.startButton()).toBeEnabled();
+      expect(screen.getByText("Hello")).toBeInTheDocument();
+    });
+
+    it("keeps the original error, and summarises once, if the session closes because of it", async () => {
+      await startLiveCall();
+      sendTurn(0, { text: "Hello", speaker: "A" });
+
+      sendTranscriberError("Connection lost");
+      sendClose();
+
+      expect(await screen.findByText("Reason for call: Noise complaint.")).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent("Connection lost");
+      expect(
+        fetchMock.mock.calls.filter(([url]) => url === "/api/get-call-summary"),
+      ).toHaveLength(1);
+    });
+
+    it("shows both errors if the summary then fails too", async () => {
+      respondWith({ summary: () => new Response(null, { status: 500 }) });
+      const view = await startLiveCall();
+      sendTurn(0, { text: "Hello", speaker: "A" });
+
+      sendTranscriberError("Connection lost.");
+
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Connection lost. Whoops! Unable to generate a summary",
+        ),
+      );
+      expect(view.status()).toHaveTextContent("Error");
+    });
+
+    it("doesn't allow a new call until a dropped one is summarised", async () => {
+      let finishClosing!: () => void;
+      transcriber.close.mockImplementation(
+        () => new Promise<void>((resolve) => (finishClosing = resolve)),
+      );
+      const view = await startLiveCall();
+      sendTurn(0, { text: "Hello", speaker: "A" });
+
+      sendTranscriberError("Connection lost");
+
+      expect(view.status()).toHaveTextContent("Ending");
+      expect(view.startButton()).toBeDisabled();
+      await act(async () => finishClosing());
+      await screen.findByText("Reason for call: Noise complaint.");
+      expect(view.startButton()).toBeEnabled();
+    });
+
+    it("isn't an error when the call handler ended the call", async () => {
+      // Like the SDK, report the close before close() finishes.
+      transcriber.close.mockImplementation(async () => sendClose());
+      const view = await startLiveCall();
+      sendTurn(0, { text: "Hello", speaker: "A" });
+
+      await view.user.click(view.endButton());
+
+      expect(await screen.findByText("Reason for call: Noise complaint.")).toBeInTheDocument();
+      expect(view.status()).toHaveTextContent("Idle");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
   });
 
@@ -285,6 +374,26 @@ describe("SupportCallAssistant", () => {
       });
     });
 
+    it("carries on ending the call if the session fails while it is closing", async () => {
+      let finishClosing!: () => void;
+      transcriber.close.mockImplementation(
+        () => new Promise<void>((resolve) => (finishClosing = resolve)),
+      );
+      const view = await startLiveCall();
+      sendTurn(0, { text: "Hello", speaker: "A" });
+      await view.user.click(view.endButton());
+
+      sendTranscriberError("Connection lost");
+
+      // Start call must stay off, or a new call could mix with this one.
+      expect(view.status()).toHaveTextContent("Ending");
+      expect(view.startButton()).toBeDisabled();
+
+      await act(async () => finishClosing());
+      expect(await screen.findByText("Reason for call: Noise complaint.")).toBeInTheDocument();
+      expect(view.status()).toHaveTextContent("Idle");
+    });
+
     it("shows that it is summarising while waiting for the summary", async () => {
       let releaseSummary!: () => void;
       fetchMock.mockImplementation(async (url) => {
@@ -329,6 +438,19 @@ describe("SupportCallAssistant", () => {
       expect(view.status()).toHaveTextContent("Idle");
     });
 
+    it.each([
+      [429, "Too many summaries requested. Please wait a minute and try again."],
+      [413, "The transcript is too long to summarise."],
+    ])("explains why the summary was refused with a %i", async (status, message) => {
+      respondWith({ summary: () => Response.json({ error: message }, { status }) });
+      const view = await startLiveCall();
+      sendTurn(0, { text: "Hello", speaker: "A" });
+
+      await view.user.click(view.endButton());
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    });
+
     it("still finishes the call if closing the transcriber fails", async () => {
       transcriber.close.mockRejectedValue(new Error("already closed"));
       const view = await startLiveCall();
@@ -337,6 +459,134 @@ describe("SupportCallAssistant", () => {
       await view.user.click(view.endButton());
 
       expect(await screen.findByText("Reason for call: Noise complaint.")).toBeInTheDocument();
+    });
+  });
+
+  describe("when a call is abandoned while it is still connecting", () => {
+    // Each of these holds one step of connecting open until the test releases it.
+    function holdToken() {
+      let release!: () => void;
+      fetchMock.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve(Response.json({ token: "temp-token" }));
+          }),
+      );
+      return () => act(async () => release());
+    }
+
+    function holdTranscriber() {
+      let release!: () => void;
+      vi.mocked(startTranscriber).mockImplementationOnce((_token, _onTurn, onLost) => {
+        sendTranscriberError = (message) => act(() => onLost(message));
+        return new Promise((resolve) => {
+          release = () => resolve(transcriber as never);
+        });
+      });
+      return () => act(async () => release());
+    }
+
+    function holdMicrophone() {
+      let release!: () => void;
+      let deny!: () => void;
+      vi.mocked(startMicrophone).mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            release = () => resolve(microphone);
+            deny = () => reject(new DOMException("denied", "NotAllowedError"));
+          }),
+      );
+      return {
+        release: () => act(async () => release()),
+        deny: () => act(async () => deny()),
+      };
+    }
+
+    it("doesn't open a session if the page is left while the token is fetched", async () => {
+      const releaseToken = holdToken();
+      const view = renderAssistant();
+      await view.user.click(view.startButton());
+
+      view.unmount();
+      await releaseToken();
+
+      expect(startTranscriber).not.toHaveBeenCalled();
+      expect(startMicrophone).not.toHaveBeenCalled();
+    });
+
+    it("closes the session and leaves the microphone off if the page is left while connecting", async () => {
+      const releaseTranscriber = holdTranscriber();
+      const view = renderAssistant();
+      await view.user.click(view.startButton());
+      await waitFor(() => expect(startTranscriber).toHaveBeenCalled());
+
+      view.unmount();
+      await releaseTranscriber();
+
+      expect(transcriber.close).toHaveBeenCalledTimes(1);
+      expect(startMicrophone).not.toHaveBeenCalled();
+    });
+
+    it("turns the microphone off if the page is left while it is starting", async () => {
+      const heldMicrophone = holdMicrophone();
+      const view = renderAssistant();
+      await view.user.click(view.startButton());
+      await waitFor(() => expect(startMicrophone).toHaveBeenCalled());
+
+      view.unmount();
+      await heldMicrophone.release();
+
+      expect(microphone.stop).toHaveBeenCalledTimes(1);
+      expect(transcriber.close).toHaveBeenCalledTimes(1);
+    });
+
+    it("turns the microphone off and stays on the error if the session fails while it is starting", async () => {
+      const heldMicrophone = holdMicrophone();
+      const view = renderAssistant();
+      await view.user.click(view.startButton());
+      await waitFor(() => expect(startMicrophone).toHaveBeenCalled());
+
+      sendTranscriberError("Connection lost");
+      await heldMicrophone.release();
+
+      expect(microphone.stop).toHaveBeenCalledTimes(1);
+      expect(transcriber.close).toHaveBeenCalledTimes(1);
+      expect(view.status()).toHaveTextContent("Error");
+      expect(screen.getByRole("alert")).toHaveTextContent("Connection lost");
+    });
+
+    it("keeps the first error if the microphone is then denied", async () => {
+      const heldMicrophone = holdMicrophone();
+      const view = renderAssistant();
+      await view.user.click(view.startButton());
+      await waitFor(() => expect(startMicrophone).toHaveBeenCalled());
+
+      sendTranscriberError("Connection lost");
+      await heldMicrophone.deny();
+
+      expect(screen.getByRole("alert")).toHaveTextContent("Connection lost");
+    });
+
+    it("doesn't let an abandoned attempt disturb the next call", async () => {
+      const heldMicrophone = holdMicrophone();
+      const view = renderAssistant();
+      await view.user.click(view.startButton());
+      await waitFor(() => expect(startMicrophone).toHaveBeenCalled());
+      const sendOldError = sendTranscriberError;
+      sendOldError("Connection lost");
+
+      // The second call gets its own microphone, which must stay on.
+      const secondMicrophone = { stop: vi.fn() };
+      vi.mocked(startMicrophone).mockResolvedValueOnce(secondMicrophone);
+      await view.user.click(view.startButton());
+      await waitFor(() => expect(view.status()).toHaveTextContent("Live"));
+      await heldMicrophone.release();
+      sendOldError("Connection lost again");
+
+      expect(microphone.stop).toHaveBeenCalledTimes(1);
+      expect(secondMicrophone.stop).not.toHaveBeenCalled();
+      expect(view.status()).toHaveTextContent("Live");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
   });
 

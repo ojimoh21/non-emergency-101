@@ -1,3 +1,5 @@
+import { UserFacingError } from "@/lib/user-facing-error";
+
 // AUDIO FORMAT PRODUCED BY THIS FILE
 //   Sample rate: 16,000 Hz (SAMPLE_RATE below)
 //   Encoding:    32-bit float PCM (Float32Array, values from -1 to 1)
@@ -30,7 +32,7 @@ export async function startMicrophone(
 ): Promise<Microphone> {
   // Browsers only expose the microphone on https:// or localhost.
   if (!navigator.mediaDevices) {
-    throw new Error("Microphone access needs https:// or localhost.");
+    throw new UserFacingError("Microphone access needs https:// or localhost.");
   }
 
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -77,5 +79,6 @@ export function describeMicrophoneError(error: unknown): string {
   if (error instanceof DOMException && error.name === "NotFoundError") {
     return "No microphone was found.";
   }
+  if (error instanceof UserFacingError) return error.message;
   return "Could not start the call.";
 }

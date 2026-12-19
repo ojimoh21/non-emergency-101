@@ -5,6 +5,7 @@ import {
   describeMicrophoneError,
   startMicrophone,
 } from "@/lib/microphone";
+import { UserFacingError } from "@/lib/user-facing-error";
 
 describe("convert32ArrayTo16IntArray", () => {
   it("scales float samples to 16-bit integers", () => {
@@ -37,6 +38,12 @@ describe("describeMicrophoneError", () => {
   it("explains a missing microphone", () => {
     expect(describeMicrophoneError(new DOMException("none", "NotFoundError"))).toBe(
       "No microphone was found.",
+    );
+  });
+
+  it("shows a message that was written for the user", () => {
+    expect(describeMicrophoneError(new UserFacingError("Please wait a minute."))).toBe(
+      "Please wait a minute.",
     );
   });
 
@@ -101,6 +108,7 @@ describe("startMicrophone", () => {
     await expect(startMicrophone(vi.fn())).rejects.toThrow(
       "Microphone access needs https:// or localhost.",
     );
+    await expect(startMicrophone(vi.fn())).rejects.toBeInstanceOf(UserFacingError);
   });
 
   it("captures mono audio at 16 kHz through the worklet", async () => {
